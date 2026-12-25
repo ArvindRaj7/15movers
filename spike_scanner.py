@@ -1,0 +1,219 @@
+#!/usr/bin/env python3
+"""
+Spike scanner for The Stock Market Game.
+
+Ranks US stocks by % gain over the last 15 minutes and shows how long ago the
+spike hit and what the price has done since.
+
+Setup:   pip install -U yfinance pandas
+Run:     python spike_scanner.py
+Repeat:  python spike_scanner.py --watch 120
+Options: python spike_scanner.py --help
+"""
+import argparse
+import sys
+import time
+
+import pandas as pd
+
+# SMG excluded symbols. Add new ones anywhere in here, one per line or comma separated.
+EXCLUDED_RAW = """
+ABVC,ADDDF,ADDDY,ADDYY,AGMA,AGPPY,AGQ,AKO.B,AKOA,AKOB,AKZOY,ALPMY,ALTA,AMJL,AMZA,APPL,APTO,ARJ,ATT
+BAIRY,BDCL,BF.A,BF.B,BFA,BGZ,BIB,BIS,BNHNA,BNKD,BNKO,BNKU,BNKZ,BOIL,BRK.A,BRZU,BTMC,BYDDY,BZQ
+CBS-A,CBS.A,CBSA,CCME,CDSCY,CFIGY,CGL.A,CGLA,CHAD,CHAU,CMD,CMM,CPM,CROC,CRWZY,CSRXF,CURE,CWEB,CYN PC
+DAUD,DCHF,DDG,DDM,DEUR,DFEN,DFVL,DFVS,DGBP,DGICB,DGLD,DGP,DGZ,DIG,DJPY,DLBS,DNO,DNZOY,DOG,DPK,DPST
+DRIP,DRN,DRV,DSXJ,DTEGY,DTO,DTUL,DTUS,DTYS,DUG,DUSL,DUST,DVYL,DWSH,DXD,DZK,DZZ
+EDC,EDZ,EET,EEV,EFO,EFU,EFZ,EMTY,EPV,ERTS,ERX,ERY,EUFL,EUFX,EUM,EUO,EURL,EWV,EXIV,EZJ
+FAS,FAZ,FBGX,FEUL,FFEU,FIEE,FIHD,FINU,FINZ,FIYY,FLEU,FLGE,FNGD,FNGO,FNGU,FNGZ,FO,FRC PC,FRLG,FXP
+GASL,GASX,GLL,GLSI,GMXRP,GNAF,GSPA,GSPC,GUSH
+HANS,HAVA,HDGE,HDLV,HEIA,HGKGY,HIBL,HIBS,HIT,HNDL,HOML,HRBN,HUB.A,HUB.B,HUBA,HUNT
+INDL,ITA,ITOCY,JDST,JNUG,JPNL,JWA,KFT,KNAB,KOLD,KORU,KRS,KV.A,KV.B,KVA,KVB
+LABD,LABU,LACK,LBDC,LBJ,LDSF,LGOV,LMLP,LNVGY,LRET,LSTZA,LSTZB,LTL
+MEXX,MIDU,MIDZ,MLPQ,MLPZ,MORL,MRAAY,MRRL,MUTE,MVV,MWN,MYY,MZZ
+NAIL,NDBKY,NEED,NRGD,NRGO,NRGU,NRGZ,NSANY,NTDOF,NUGT,OPYGY,OSIZ,OXLC P
+PASS,PBR.A,PBRA,PFFL,PHNVY,PILL,PLAA,PNSWY,POAHY,PPDM,PPEM,PPLC,PPMC,PPSC,PRISIB,PSQ,PST
+QID,QLD,QQQQ,RDS.B,REK,REML,REPYY,RETL,REW,RHHBY,RIMM,RMGOY,ROLA,ROM,RUSL,RUSS,RVRS,RWM,RXD,RXL,RYCEY
+SAA,SAFE,SAGG,SANYY,SAYCY,SBB,SBM,SBMRY,SBRBF,SCC,SCO,SCOM,SDD,SDK,SDOW,SDP,SDS,SDYL,SEF,SFK,SH
+SIJ,SJB,SJF,SJH,SJL,SKF,SKK,SMDD,SMGKY,SMHB,SMHD,SMLL,SMN,SNEJF,SNYFY,SOMLY,SOXL,SOXS,SPDN,SPUU
+SPXL,SPXS,SPXU,SQQQ,SRS,SRTY,SSDIY,SSG,SSNGY,SSNHY,SSO,STBJF,STBUY,SVXY,SWCEY,SZK,SZKMY
+TAPA,TAPR,TAWK,TAYC O,TBF,TBT,TBX,TECL,TECS,TMF,TMICY,TMV,TNA,TOSBF,TOSYY,TOYOF,TPOR,TQQQ
+TR_912810FM5,TRRFX,TTT,TVIX,TWM,TYBS,TYD,TYO,TYP,TZA
+UAC,UAUD,UBIO,UBOT,UBR,UBT,UCC,UCHF,UCLQF,UCO,UCOM,UDN,UDOW,UEUR,UGBP,UGE,UGL,UJB,UJPY,ULE,UMDD
+UPRO,UPV,UPW,URE,URTY,USD,UST,UTSL,UVXY,UWM,UXI,UYG,UYM
+VAC I,VIA.B,VIVDY,VLKAY,VTKHY,wen.old,WANT,WBS PE,WDRW,WEBL,WEBS,WFMI,WTID,WTIU
+XCOM,XPP,YANG,YCL,YCOM,YCS,YGRN,YINN,YXI,ZBIO,ZIV,ZSL
+"""
+
+
+def norm(symbol):
+    """SMG writes BRK.A, Yahoo writes BRK-A. Make them match."""
+    return symbol.strip().upper().replace(".", "-").replace(" ", "-")
+
+
+EXCLUDED = {norm(s) for s in EXCLUDED_RAW.replace("\n", ",").split(",") if s.strip()}
+
+MIN_PRICE = 3.0             # SMG: must be $3+ the day before AND when you trade
+MIN_MARKET_CAP = 25_000_000  # SMG minimum
+EXCHANGES = ["NMS", "NGM", "NCM", "NYQ"]  # the 3 Nasdaq tiers + NYSE
+PAGE = 250                  # Yahoo's max per request
+
+
+def get_candidates(limit, wide):
+    """Return {symbol: {name, prev_close}} for tradable stocks worth checking."""
+    import yfinance as yf
+    from yfinance import EquityQuery as Q
+
+    query = Q("and", [
+        Q("eq", ["region", "us"]),
+        Q("is-in", ["exchange", *EXCHANGES]),
+        Q("gt", ["intradayprice", MIN_PRICE]),
+        Q("gte", ["intradaymarketcap", MIN_MARKET_CAP]),
+    ])
+    # Today's top gainers, plus the most traded (catches beaten-down stocks bouncing)
+    searches = [("percentchange", limit), ("dayvolume", limit // 2)]
+    if wide:
+        searches = [("dayvolume", 10_000)]
+
+    found = {}
+    for sort_field, want in searches:
+        for offset in range(0, want, PAGE):
+            size = min(PAGE, want - offset)
+            page = yf.screen(query, offset=offset, size=size,
+                             sortField=sort_field, sortAsc=False)
+            quotes = (page or {}).get("quotes", [])
+            for q in quotes:
+                prev = q.get("regularMarketPreviousClose")
+                sym = q.get("symbol", "")
+                if prev and prev > MIN_PRICE and sym and norm(sym) not in EXCLUDED:
+                    found[sym] = {"name": q.get("shortName") or "", "prev_close": prev}
+            if len(quotes) < size:
+                break
+    return found
+
+
+def get_minute_bars(symbols):
+    """Return {symbol: DataFrame of 1-minute Close/Volume}."""
+    import yfinance as yf
+
+    bars = {}
+    for i in range(0, len(symbols), 200):
+        chunk = symbols[i:i + 200]
+        data = yf.download(chunk, period="1d", interval="1m", group_by="ticker",
+                           auto_adjust=False, prepost=False, progress=False, threads=True)
+        if data is None or data.empty:
+            continue
+        for sym in chunk:
+            if sym in data.columns.get_level_values(0):
+                df = data[sym][["Close", "Volume"]].dropna(subset=["Close"])
+                if len(df) >= 2:
+                    bars[sym] = df
+    return bars
+
+
+def analyze(df, now, window):
+    """Gain over the window, biggest 1-minute jump in it, and the move since."""
+    start = now - pd.Timedelta(minutes=window)
+    before = df[df.index <= start]
+    recent = df[df.index > start]
+    if before.empty or recent.empty:
+        return None
+    # Include the last price before the window so its first jump counts too
+    closes = pd.concat([before["Close"].iloc[-1:], recent["Close"]])
+    jumps = closes.pct_change().iloc[1:] * 100
+    spike_at = jumps.idxmax()
+    last = closes.iloc[-1]
+    mins = lambda t: max(0, int((now - t).total_seconds() // 60))
+    return {
+        "price": last,
+        "old_price": closes.iloc[0],
+        "gain": (last / closes.iloc[0] - 1) * 100,
+        "spike_ago": mins(spike_at),
+        "spike_size": jumps.max(),
+        "since_spike": (last / closes[spike_at] - 1) * 100,
+        "volume": int(recent["Volume"].sum()),
+        "last_trade_ago": mins(recent.index[-1]),
+    }
+
+
+def rank(bars, info, now, window, min_volume):
+    rows = []
+    for sym, df in bars.items():
+        r = analyze(df, now, window)
+        if r and r["gain"] > 0 and min(r["price"], r["old_price"]) >= MIN_PRICE and r["volume"] >= min_volume:
+            rows.append({"symbol": sym, **info[sym], **r})
+    return sorted(rows, key=lambda r: r["gain"], reverse=True)
+
+
+def show(rows, top, window):
+    if not rows:
+        print("Nothing matched.")
+        return
+    print(f"{'#':>2}  {'Ticker':<7}{f'{window}m gain':>9}{'Spike was':>12}{'Spike size':>12}"
+          f"{'Since spike':>13}{f'{window}m ago':>10}{'Now':>10}{'Prev close':>12}{'Volume':>12}  Company")
+    print("-" * 128)
+    for i, r in enumerate(rows[:top], 1):
+        ago = f"{r['spike_ago']}m ago"
+        flag = "  [no trades for %dm - halted?]" % r["last_trade_ago"] if r["last_trade_ago"] >= 4 else ""
+        print(f"{i:>2}  {r['symbol']:<7}{r['gain']:>+8.2f}%{ago:>12}{r['spike_size']:>+11.2f}%"
+              f"{r['since_spike']:>+12.2f}%{r['old_price']:>10.2f}{r['price']:>10.2f}{r['prev_close']:>12.2f}"
+              f"{r['volume']:>12,}  {r['name'][:24]}{flag}")
+
+
+def scan(args):
+    print("Finding candidates...", flush=True)
+    info = get_candidates(args.candidates, args.wide)
+    if not info:
+        print("Yahoo returned no stocks. Wait a minute and try again.")
+        return
+    print(f"Checking minute-by-minute prices on {len(info)} stocks...", flush=True)
+    bars = get_minute_bars(list(info))
+    if not bars:
+        print("No minute data came back. Yahoo may be rate limiting you; wait a few minutes.")
+        return
+
+    now = pd.Timestamp.now(tz="America/New_York")
+    newest = max(df.index[-1] for df in bars.values()).tz_convert("America/New_York")
+    age = (now - newest).total_seconds() / 60
+    if age > 20:
+        print(f"\n*** MARKET CLOSED: replaying the end of the last session "
+              f"({newest:%a %b %d, %I:%M %p} ET). Not live. ***\n")
+        now = newest
+    else:
+        print(f"\n{now:%a %b %d, %I:%M:%S %p} ET  |  newest price bar started {age:.0f} min ago\n")
+        if age > 3:
+            print("*** WARNING: this data feed is lagging. Check a live quote before trading. ***\n")
+    show(rank(bars, info, now, args.minutes, args.min_volume), args.top, args.minutes)
+
+
+def main():
+    p = argparse.ArgumentParser(description="Rank stocks by gain over the last 15 minutes.")
+    p.add_argument("--minutes", type=int, default=15, help="look-back window (default 15)")
+    p.add_argument("--top", type=int, default=20, help="rows to show (default 20)")
+    p.add_argument("--min-volume", type=int, default=10_000,
+                   help="min shares traded in the window (default 10000)")
+    p.add_argument("--candidates", type=int, default=500,
+                   help="how many of today's gainers to check (default 500)")
+    p.add_argument("--wide", action="store_true", help="check every eligible stock (slow)")
+    p.add_argument("--watch", type=int, metavar="SECONDS", help="rescan after this many seconds")
+    args = p.parse_args()
+
+    while True:
+        try:
+            scan(args)
+        except ImportError:
+            sys.exit("Missing a package. Run: pip install -U yfinance pandas")
+        except Exception as e:
+            print(f"Scan failed: {type(e).__name__}: {e}")
+            if not args.watch:
+                sys.exit(1)
+        if not args.watch:
+            break
+        print(f"\nNext scan in {args.watch}s (Ctrl+C to stop)\n")
+        time.sleep(args.watch)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        print("\nStopped.")

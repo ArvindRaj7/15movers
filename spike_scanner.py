@@ -2,11 +2,12 @@
 """
 Spike scanner for The Stock Market Game.
 
-Ranks US stocks by % gain over the last 15 minutes and shows how long ago the
-spike hit and what the price has done since.
+Ranks US stocks by % gain (or drop) over the last 15 minutes and shows how long
+ago the spike hit and what the price has done since.
 
 Setup:   pip install -U yfinance pandas
 Run:     python spike_scanner.py
+Losers:  python spike_scanner.py --losers
 Repeat:  python spike_scanner.py --watch 120
 Options: python spike_scanner.py --help
 """
@@ -69,17 +70,18 @@ def get_candidates(limit, wide):
         Q("gt", ["intradayprice", MIN_PRICE]),
         Q("gte", ["intradaymarketcap", MIN_MARKET_CAP]),
     ])
-    # Today's top gainers, plus the most traded (catches beaten-down stocks bouncing)
-    searches = [("percentchange", limit), ("dayvolume", limit // 2)]
+    # Today's top gainers and losers, plus the most traded (catches sudden reversals)
+    searches = [("percentchange", limit, False), ("percentchange", limit, True),
+                ("dayvolume", limit // 2, False)]
     if wide:
-        searches = [("dayvolume", 10_000)]
+        searches = [("dayvolume", 10_000, False)]
 
     found = {}
-    for sort_field, want in searches:
+    for sort_field, want, ascending in searches:
         for offset in range(0, want, PAGE):
             size = min(PAGE, want - offset)
             page = yf.screen(query, offset=offset, size=size,
-                             sortField=sort_field, sortAsc=False)
+                             sortField=sort_field, sortAsc=ascending)
             quotes = (page or {}).get("quotes", [])
             for q in quotes:
                 prev = q.get("regularMarketPreviousClose")
@@ -110,8 +112,8 @@ def get_minute_bars(symbols):
     return bars
 
 
-def analyze(df, now, window):
-    """Gain over the window, biggest 1-minute jump in it, and the move since."""
+def analyze(df, now, window, losers=False):
+    """Move over the window, biggest 1-minute jump (or drop) in it, and the move since."""
     start = now - pd.Timedelta(minutes=window)
     before = df[df.index <= start]
     recent = df[df.index > start]
@@ -120,7 +122,7 @@ def analyze(df, now, window):
     # Include the last price before the window so its first jump counts too
     closes = pd.concat([before["Close"].iloc[-1:], recent["Close"]])
     jumps = closes.pct_change().iloc[1:] * 100
-    spike_at = jumps.idxmax()
+    spike_at = jumps.idxmin() if losers else jumps.idxmax()
     last = closes.iloc[-1]
     mins = lambda t: max(0, int((now - t).total_seconds() // 60))
     return {
@@ -128,27 +130,28 @@ def analyze(df, now, window):
         "old_price": closes.iloc[0],
         "gain": (last / closes.iloc[0] - 1) * 100,
         "spike_ago": mins(spike_at),
-        "spike_size": jumps.max(),
+        "spike_size": jumps[spike_at],
         "since_spike": (last / closes[spike_at] - 1) * 100,
         "volume": int(recent["Volume"].sum()),
         "last_trade_ago": mins(recent.index[-1]),
     }
 
 
-def rank(bars, info, now, window, min_volume):
+def rank(bars, info, now, window, min_volume, losers=False):
     rows = []
     for sym, df in bars.items():
-        r = analyze(df, now, window)
-        if r and r["gain"] > 0 and min(r["price"], r["old_price"]) >= MIN_PRICE and r["volume"] >= min_volume:
+        r = analyze(df, now, window, losers)
+        right_way = r and (r["gain"] < 0 if losers else r["gain"] > 0)
+        if right_way and min(r["price"], r["old_price"]) >= MIN_PRICE and r["volume"] >= min_volume:
             rows.append({"symbol": sym, **info[sym], **r})
-    return sorted(rows, key=lambda r: r["gain"], reverse=True)
+    return sorted(rows, key=lambda r: r["gain"], reverse=not losers)
 
 
 def show(rows, top, window):
     if not rows:
         print("Nothing matched.")
         return
-    print(f"{'#':>2}  {'Ticker':<7}{f'{window}m gain':>9}{'Spike was':>12}{'Spike size':>12}"
+    print(f"{'#':>2}  {'Ticker':<7}{f'{window}m move':>9}{'Spike was':>12}{'Spike size':>12}"
           f"{'Since spike':>13}{f'{window}m ago':>10}{'Now':>10}{'Prev close':>12}{'Volume':>12}  Company")
     print("-" * 128)
     for i, r in enumerate(rows[:top], 1):
@@ -182,17 +185,18 @@ def scan(args):
         print(f"\n{now:%a %b %d, %I:%M:%S %p} ET  |  newest price bar started {age:.0f} min ago\n")
         if age > 3:
             print("*** WARNING: this data feed is lagging. Check a live quote before trading. ***\n")
-    show(rank(bars, info, now, args.minutes, args.min_volume), args.top, args.minutes)
+    show(rank(bars, info, now, args.minutes, args.min_volume, args.losers), args.top, args.minutes)
 
 
 def main():
-    p = argparse.ArgumentParser(description="Rank stocks by gain over the last 15 minutes.")
+    p = argparse.ArgumentParser(description="Rank stocks by gain or drop over the last 15 minutes.")
     p.add_argument("--minutes", type=int, default=15, help="look-back window (default 15)")
     p.add_argument("--top", type=int, default=20, help="rows to show (default 20)")
     p.add_argument("--min-volume", type=int, default=10_000,
                    help="min shares traded in the window (default 10000)")
     p.add_argument("--candidates", type=int, default=500,
-                   help="how many of today's gainers to check (default 500)")
+                   help="how many of today's gainers, and losers, to check (default 500)")
+    p.add_argument("--losers", action="store_true", help="rank the biggest drops instead")
     p.add_argument("--wide", action="store_true", help="check every eligible stock (slow)")
     p.add_argument("--watch", type=int, metavar="SECONDS", help="rescan after this many seconds")
     args = p.parse_args()

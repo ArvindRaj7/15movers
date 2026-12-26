@@ -34,12 +34,13 @@ def load_bars(symbols):
     return bars, pd.Timestamp.now(tz=ET)
 
 
-def estimate(r, invested):
-    """Whole shares bought at the 15m-ago price, and the profit if sold at the current one."""
+def estimate(r, invested, losers):
+    """Whole shares at the 15m-ago price, and the profit if closed at the current one."""
     shares = int((invested - COMMISSION) // r["old_price"])
     if shares < MIN_SHARES:
         return None, None
-    return shares, shares * (r["price"] - r["old_price"]) - 2 * COMMISSION
+    move = r["price"] - r["old_price"]
+    return shares, shares * (-move if losers else move) - 2 * COMMISSION
 
 
 def status(r, shares):
@@ -51,17 +52,18 @@ def status(r, shares):
     return ". ".join(notes)
 
 
-def to_table(rows, invested):
-    rows = [(r, *estimate(r, invested)) for r in rows]
+def to_table(rows, invested, losers):
+    move, spike = ("drop", "Drop") if losers else ("gain", "Spike")
+    rows = [(r, *estimate(r, invested, losers)) for r in rows]
     return pd.DataFrame([{
         "Ticker": r["symbol"],
-        "15m gain": r["gain"],
+        f"15m {move}": r["gain"],
         "Est. profit": profit,
         "Shares": shares,
-        "Spike was": r["spike_ago"],
+        f"{spike} was": r["spike_ago"],
         "Game catches up in": max(0, WINDOW - r["spike_ago"]),
-        "Spike size": r["spike_size"],
-        "Since spike": r["since_spike"],
+        f"{spike} size": r["spike_size"],
+        f"Since {spike.lower()}": r["since_spike"],
         "15m ago": r["old_price"],
         "Now": r["price"],
         "Prev close": r["prev_close"],
@@ -71,37 +73,52 @@ def to_table(rows, invested):
     } for r, shares, profit in rows]).astype({"Est. profit": "Float64", "Shares": "Int64"})
 
 
-PCT = st.column_config.NumberColumn(format="%+.2f%%")
-USD = st.column_config.NumberColumn(format="$%.2f")
+Num = st.column_config.NumberColumn
+PCT = Num(format="%+.2f%%")
+USD = Num(format="$%.2f")
 COLUMNS = {
     "15m gain": PCT,
-    "Est. profit": st.column_config.NumberColumn(
-        format="dollar", help="If you buy at the 15m-ago price and sell at the current one, after $10 in fees"),
-    "Shares": st.column_config.NumberColumn(format="localized", help="Whole shares your money buys at the 15m-ago price"),
-    "Spike was": st.column_config.NumberColumn(
-        format="%d min ago", help="When the biggest one-minute jump happened"),
-    "Game catches up in": st.column_config.NumberColumn(
-        format="%d min", help="Estimate, assuming the game runs exactly 15 minutes behind"),
+    "15m drop": PCT,
+    "Est. profit": Num(format="dollar", help="Opening at the 15m-ago price and closing at the current one, after $10 in fees"),
+    "Shares": Num(format="localized", help="Whole shares your money covers at the 15m-ago price"),
+    "Spike was": Num(format="%d min ago", help="When the biggest one-minute jump happened"),
+    "Drop was": Num(format="%d min ago", help="When the biggest one-minute drop happened"),
+    "Game catches up in": Num(format="%d min", help="Estimate, assuming the game runs exactly 15 minutes behind"),
     "Spike size": PCT,
-    "Since spike": st.column_config.NumberColumn(
-        format="%+.2f%%", help="Negative means it's already fading"),
-    "15m ago": st.column_config.NumberColumn(
-        format="$%.2f", help="Should be close to the game's price. Check before you trade"),
+    "Drop size": PCT,
+    "Since spike": Num(format="%+.2f%%", help="Negative means it's already fading"),
+    "Since drop": Num(format="%+.2f%%", help="Positive means it's already bouncing back, which hurts a short"),
+    "15m ago": Num(format="$%.2f", help="Should be close to the game's price. Check before you trade"),
     "Now": USD,
     "Prev close": USD,
-    "Volume": st.column_config.NumberColumn(format="localized", help="Shares traded in the last 15 minutes"),
+    "Volume": Num(format="localized", help="Shares traded in the last 15 minutes"),
 }
 
 st.title("Spike Scanner")
-st.caption("Biggest gains over the last 15 minutes. Excluded SMG stocks and anything under $3 are left out.")
+st.caption("Biggest moves over the last 15 minutes. Excluded SMG stocks and anything under $3 are left out.")
 
 with st.sidebar:
     invested = st.slider("Money invested per stock", 1_000, 100_000, 10_000, step=1_000, format="$%d")
     top = st.slider("Rows to show", 5, 50, 20, step=5)
-    limit = st.select_slider("Top gainers to check", [100, 200, 300, 500], value=200,
-                             help="More finds more, but it's slower and Yahoo is likelier to block it")
+    limit = st.select_slider("Gainers and losers to check", [50, 100, 150, 200, 300], value=150,
+                             help="This many of each. More finds more, but it's slower and Yahoo is likelier to block it")
     min_volume = st.number_input("Min shares traded in 15 min", 0, value=10_000, step=5_000)
     auto = st.toggle("Refresh every 2 minutes")
+
+
+def show_side(bars, info, now, losers):
+    rows = scanner.rank(bars, info, now, WINDOW, min_volume, losers)[:top]
+    if not rows:
+        st.info("No stocks matched. Try lowering the minimum shares traded.")
+        return
+    st.dataframe(to_table(rows, invested, losers), column_config=COLUMNS, hide_index=True,
+                 width="stretch", height=38 + 35 * len(rows))
+    action = f"short \\${invested:,} of" if losers else f"put \\${invested:,} into"
+    note = (f"Est. profit assumes you {action} that one stock, the game fills at the 15m-ago price, "
+            "and the stock holds its current price until the game catches up. It's an estimate, not a guarantee.")
+    if losers:
+        note += " If a shorted stock bounces, you lose money, and there's no cap on how much."
+    st.caption(note)
 
 
 @st.fragment(run_every=120 if auto else None)
@@ -131,14 +148,11 @@ def results():
         if scanned.hour * 60 + scanned.minute < 9 * 60 + 46:
             st.info("The scanner needs 15 minutes of trading first, so results start around 9:46 AM ET.")
 
-    rows = scanner.rank(bars, info, now, WINDOW, min_volume)[:top]
-    if not rows:
-        st.info("No stocks matched. Try lowering the minimum shares traded.")
-        return
-    st.dataframe(to_table(rows, invested), column_config=COLUMNS, hide_index=True, width="stretch",
-                 height=38 + 35 * len(rows))
-    st.caption(f"Est. profit assumes you put \\${invested:,} into that one stock, the game fills at the 15m-ago price, "
-               "and the stock holds its current price until the game catches up. It's an estimate, not a guarantee.")
+    gainers, losers = st.tabs(["Biggest gainers (buy)", "Biggest losers (short)"])
+    with gainers:
+        show_side(bars, info, now, losers=False)
+    with losers:
+        show_side(bars, info, now, losers=True)
 
 
 results()

@@ -6,8 +6,10 @@ import spike_scanner as scanner
 
 WINDOW = 15  # minutes the game runs behind
 ET = "America/New_York"
+COMMISSION = 5   # SMG charges $5 per trade, so $10 to buy and sell
+MIN_SHARES = 10  # SMG minimum buy order
 
-st.set_page_config(page_title="Spike Scanner", page_icon="📈", layout="wide")
+st.set_page_config(page_title="Spike Scanner", layout="wide")
 
 
 class NoData(Exception):
@@ -32,10 +34,30 @@ def load_bars(symbols):
     return bars, pd.Timestamp.now(tz=ET)
 
 
-def to_table(rows):
+def estimate(r, invested):
+    """Whole shares bought at the 15m-ago price, and the profit if sold at the current one."""
+    shares = int((invested - COMMISSION) // r["old_price"])
+    if shares < MIN_SHARES:
+        return None, None
+    return shares, shares * (r["price"] - r["old_price"]) - 2 * COMMISSION
+
+
+def status(r, shares):
+    notes = []
+    if shares is None:
+        notes.append(f"Too pricey for {MIN_SHARES} shares")
+    if r["last_trade_ago"] >= 4:
+        notes.append(f"No trades for {r['last_trade_ago']}m, halted?")
+    return ". ".join(notes)
+
+
+def to_table(rows, invested):
+    rows = [(r, *estimate(r, invested)) for r in rows]
     return pd.DataFrame([{
         "Ticker": r["symbol"],
         "15m gain": r["gain"],
+        "Est. profit": profit,
+        "Shares": shares,
         "Spike was": r["spike_ago"],
         "Game catches up in": max(0, WINDOW - r["spike_ago"]),
         "Spike size": r["spike_size"],
@@ -44,15 +66,18 @@ def to_table(rows):
         "Now": r["price"],
         "Prev close": r["prev_close"],
         "Volume": r["volume"],
-        "Status": f"No trades for {r['last_trade_ago']}m, halted?" if r["last_trade_ago"] >= 4 else "",
+        "Status": status(r, shares),
         "Company": r["name"],
-    } for r in rows])
+    } for r, shares, profit in rows]).astype({"Est. profit": "Float64", "Shares": "Int64"})
 
 
 PCT = st.column_config.NumberColumn(format="%+.2f%%")
 USD = st.column_config.NumberColumn(format="$%.2f")
 COLUMNS = {
     "15m gain": PCT,
+    "Est. profit": st.column_config.NumberColumn(
+        format="dollar", help="If you buy at the 15m-ago price and sell at the current one, after $10 in fees"),
+    "Shares": st.column_config.NumberColumn(format="localized", help="Whole shares your money buys at the 15m-ago price"),
     "Spike was": st.column_config.NumberColumn(
         format="%d min ago", help="When the biggest one-minute jump happened"),
     "Game catches up in": st.column_config.NumberColumn(
@@ -67,10 +92,11 @@ COLUMNS = {
     "Volume": st.column_config.NumberColumn(format="localized", help="Shares traded in the last 15 minutes"),
 }
 
-st.title("📈 Spike Scanner")
+st.title("Spike Scanner")
 st.caption("Biggest gains over the last 15 minutes. Excluded SMG stocks and anything under $3 are left out.")
 
 with st.sidebar:
+    invested = st.slider("Money invested per stock", 1_000, 100_000, 10_000, step=1_000, format="$%d")
     top = st.slider("Rows to show", 5, 50, 20, step=5)
     limit = st.select_slider("Top gainers to check", [100, 200, 300, 500], value=200,
                              help="More finds more, but it's slower and Yahoo is likelier to block it")
@@ -109,8 +135,10 @@ def results():
     if not rows:
         st.info("No stocks matched. Try lowering the minimum shares traded.")
         return
-    st.dataframe(to_table(rows), column_config=COLUMNS, hide_index=True, width="stretch",
+    st.dataframe(to_table(rows, invested), column_config=COLUMNS, hide_index=True, width="stretch",
                  height=38 + 35 * len(rows))
+    st.caption(f"Est. profit assumes you put \\${invested:,} into that one stock, the game fills at the 15m-ago price, "
+               "and the stock holds its current price until the game catches up. It's an estimate, not a guarantee.")
 
 
 results()

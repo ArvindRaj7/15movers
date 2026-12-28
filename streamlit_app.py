@@ -23,7 +23,7 @@ def load_candidates(limit):
     info = scanner.get_candidates(limit, wide=False)
     if not info:
         raise NoData("Yahoo returned no stocks.")
-    return info
+    return info, scanner.using_backup
 
 
 @st.cache_data(ttl=90, show_spinner="Checking minute-by-minute prices...")
@@ -115,9 +115,10 @@ def show_side(bars, info, now, losers):
                  width="stretch", height=38 + 35 * len(rows))
     action = f"short \\${invested:,} of" if losers else f"put \\${invested:,} into"
     note = (f"Est. profit assumes you {action} that one stock, the game fills at the 15m-ago price, "
-            "and the stock holds its current price until the game catches up. It's an estimate, not a guarantee.")
+            "and you close about 15 minutes from now, when the game reaches the current price. "
+            "It's an estimate, not a guarantee.")
     if losers:
-        note += " If a shorted stock bounces, you lose money, and there's no cap on how much."
+        note += " If you miss that moment and the stock bounces, you can lose money, and there's no cap on how much."
     st.caption(note)
 
 
@@ -126,15 +127,18 @@ def results():
     if st.button("Scan now", type="primary"):
         st.caption("Prices are reused for up to 90 seconds so Yahoo doesn't block the site.")
     try:
-        info = load_candidates(limit)
+        info, backup = load_candidates(limit)
         bars, scanned = load_bars(tuple(sorted(info)))
     except Exception as e:
-        limited = "RateLimit" in type(e).__name__ or isinstance(e, NoData)
-        st.error("Yahoo isn't sending data right now, probably a rate limit. Wait a few minutes and hit Scan now."
+        limited = "RateLimit" in type(e).__name__ or isinstance(e, NoData) or "401" in str(e)
+        st.error("Yahoo isn't sending data right now, even after a fresh try. Wait a few minutes and hit Scan now."
                  if limited else "The scan failed.")
         st.caption(f"Details: {type(e).__name__}: {e}")
         return
 
+    if backup:
+        st.warning("Yahoo refused the full search, so this is a shorter backup list. It can miss stocks, "
+                   "especially small ones.")
     newest = max(df.index[-1] for df in bars.values()).tz_convert(ET)
     lag = (scanned - newest).total_seconds() / 60
     now = scanned

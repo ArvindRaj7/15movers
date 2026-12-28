@@ -59,9 +59,63 @@ EXCHANGES = ["NMS", "NGM", "NCM", "NYQ"]  # the 3 Nasdaq tiers + NYSE
 PAGE = 250                  # Yahoo's max per request
 
 
+using_backup = False  # True when Yahoo refused the full search and the shorter backup lists were used
+BACKUP_LISTS = ["day_gainers", "day_losers", "small_cap_gainers", "most_actives"]
+
+
+def reset_yahoo():
+    """Forget Yahoo's saved cookie and token. yfinance can get stuck on a bad one (HTTP 401)."""
+    try:
+        from yfinance import cache
+        cache.get_cookie_cache().store("curlCffi", None)
+    except Exception:
+        pass
+    try:
+        from yfinance.data import YfData
+        data = YfData()
+        data._crumb = data._cookie = None
+        data._cookie_strategy = "basic"
+        data._session.cookies.clear()
+    except Exception:
+        pass
+
+
+def screen(query, **options):
+    """yf.screen, but with a fresh Yahoo session and another try if it's refused."""
+    import yfinance as yf
+    for wait in (1, 3, None):
+        try:
+            return yf.screen(query, **options)
+        except Exception:
+            if wait is None:
+                raise
+            reset_yahoo()
+            time.sleep(wait)
+
+
+def backup_quotes():
+    """Yahoo's ready-made lists, requested without the token that causes 401 errors."""
+    from yfinance.data import YfData
+    quotes, error = [], None
+    for name in BACKUP_LISTS:
+        try:
+            r = YfData()._session.get(
+                "https://query1.finance.yahoo.com/v1/finance/screener/predefined/saved",
+                params={"scrIds": name, "count": 250, "formatted": "false", "lang": "en-US", "region": "US"},
+                timeout=20)
+            r.raise_for_status()
+            quotes += r.json()["finance"]["result"][0]["quotes"]
+        except Exception as e:
+            error = e
+    if not quotes and error:
+        raise error
+    return [q for q in quotes if q.get("exchange") in EXCHANGES
+            and (q.get("regularMarketPrice") or 0) > MIN_PRICE and (q.get("marketCap") or 0) >= MIN_MARKET_CAP]
+
+
 def get_candidates(limit, wide):
     """Return {symbol: {name, prev_close}} for tradable stocks worth checking."""
-    import yfinance as yf
+    global using_backup
     from yfinance import EquityQuery as Q
 
     query = Q("and", [
@@ -77,17 +131,29 @@ def get_candidates(limit, wide):
         searches = [("dayvolume", 10_000, False)]
 
     found = {}
+
+    def add(quotes):
+        for q in quotes:
+            prev = q.get("regularMarketPreviousClose")
+            sym = q.get("symbol", "")
+            if prev and prev > MIN_PRICE and sym and norm(sym) not in EXCLUDED:
+                found[sym] = {"name": q.get("shortName") or "", "prev_close": prev}
+
+    using_backup = False
     for sort_field, want, ascending in searches:
         for offset in range(0, want, PAGE):
             size = min(PAGE, want - offset)
-            page = yf.screen(query, offset=offset, size=size,
-                             sortField=sort_field, sortAsc=ascending)
+            try:
+                page = screen(query, offset=offset, size=size, sortField=sort_field, sortAsc=ascending)
+            except Exception as refused:
+                try:
+                    add(backup_quotes())
+                except Exception:
+                    raise refused
+                using_backup = True
+                return found
             quotes = (page or {}).get("quotes", [])
-            for q in quotes:
-                prev = q.get("regularMarketPreviousClose")
-                sym = q.get("symbol", "")
-                if prev and prev > MIN_PRICE and sym and norm(sym) not in EXCLUDED:
-                    found[sym] = {"name": q.get("shortName") or "", "prev_close": prev}
+            add(quotes)
             if len(quotes) < size:
                 break
     return found

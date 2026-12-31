@@ -18,12 +18,12 @@ class NoData(Exception):
 
 # Cached results are shared by everyone using the site, so refreshing the page
 # doesn't send Yahoo a new pile of requests. Errors are never cached.
-@st.cache_data(ttl=300, show_spinner="Finding today's movers...")
+@st.cache_data(ttl=85, show_spinner="Checking the market for movers...")
 def load_candidates(limit):
     info = scanner.get_candidates(limit, wide=False)
     if not info:
         raise NoData("Yahoo returned no stocks.")
-    return info, scanner.using_backup
+    return info, scanner.using_backup, scanner.checked
 
 
 @st.cache_data(ttl=90, show_spinner="Checking minute-by-minute prices...")
@@ -127,7 +127,7 @@ def results():
     if st.button("Scan now", type="primary"):
         st.caption("Prices are reused for up to 90 seconds so Yahoo doesn't block the site.")
     try:
-        info, backup = load_candidates(limit)
+        info, backup, checked = load_candidates(limit)
         bars, scanned = load_bars(tuple(sorted(info)))
     except Exception as e:
         limited = "RateLimit" in type(e).__name__ or isinstance(e, NoData) or "401" in str(e)
@@ -137,8 +137,8 @@ def results():
         return
 
     if backup:
-        st.warning("Yahoo refused the full search, so this is a shorter backup list. It can miss stocks, "
-                   "especially small ones.")
+        st.warning("The whole-market scan didn't work this time, so this is a short backup list. It can miss "
+                   "stocks, especially small ones. Try again in a couple of minutes.")
     newest = max(df.index[-1] for df in bars.values()).tz_convert(ET)
     lag = (scanned - newest).total_seconds() / 60
     now = scanned
@@ -146,7 +146,7 @@ def results():
         now = newest
         st.warning(f"Market closed. Replaying the end of the last session ({newest:%a %b %d, %I:%M %p} ET). Not live.")
     else:
-        st.write(f"Scanned **{scanned:%I:%M:%S %p} ET**, checked {len(bars)} stocks")
+        st.write(f"Scanned **{scanned:%I:%M:%S %p} ET**, checked {checked or len(bars):,} stocks")
         if lag > 3:
             st.warning(f"Prices are running about {lag:.0f} minutes late. Check a live quote before trading.")
         if scanned.hour * 60 + scanned.minute < 9 * 60 + 46:

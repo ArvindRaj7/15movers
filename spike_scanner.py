@@ -14,6 +14,7 @@ Options: python spike_scanner.py --help
 import argparse
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import pandas as pd
 
@@ -113,9 +114,97 @@ def backup_quotes():
             and (q.get("regularMarketPrice") or 0) > MIN_PRICE and (q.get("marketCap") or 0) >= MIN_MARKET_CAP]
 
 
+def all_stocks():
+    """Every NYSE and Nasdaq stock big enough for the game, from Nasdaq's daily list. Loaded once a day."""
+    from yfinance.data import YfData
+    today = f"{pd.Timestamp.now(tz='America/New_York'):%Y-%m-%d}"
+    if _stocks["day"] == today:
+        return _stocks["symbols"]
+    r = YfData()._session.get("https://api.nasdaq.com/api/screener/stocks",
+                              params={"tableonly": "true", "limit": 10000, "offset": 0}, timeout=30)
+    r.raise_for_status()
+
+    def number(text):
+        try:
+            return float(str(text).replace("$", "").replace(",", ""))
+        except ValueError:
+            return 0
+
+    symbols = []
+    for row in r.json()["data"]["table"]["rows"]:
+        sym = row["symbol"].strip().replace("/", "-")
+        # 2.5, not 3: this price can be a day old. The exact check uses Yahoo's previous close
+        if (sym.replace("-", "").isalpha() and norm(sym) not in EXCLUDED
+                and number(row["marketCap"]) >= MIN_MARKET_CAP and number(row["lastsale"]) >= 2.5):
+            symbols.append(sym)
+    if len(symbols) < 500:
+        raise RuntimeError("Nasdaq's stock list came back too short")
+    _stocks.update(day=today, symbols=symbols)
+    return symbols
+
+
+_stocks = {"day": None, "symbols": []}
+
+
+def spark(symbols):
+    """Today's prices for up to 20 stocks in one request. Needs no Yahoo token."""
+    from yfinance.data import YfData
+    for attempt in range(2):
+        try:
+            r = YfData()._session.get("https://query1.finance.yahoo.com/v7/finance/spark",
+                                      params={"symbols": ",".join(symbols), "range": "1d", "interval": "5m"},
+                                      timeout=15)
+            r.raise_for_status()
+            return r.json()["spark"]["result"] or []
+        except Exception:
+            time.sleep(1)
+    return None
+
+
+def scan_whole_market(limit):
+    """Check every eligible stock's recent move and return the biggest ones, up and down."""
+    symbols = all_stocks()
+    batches = [symbols[i:i + 20] for i in range(0, len(symbols), 20)]
+    with ThreadPoolExecutor(6) as pool:
+        results = list(pool.map(spark, batches))
+    failed = sum(r is None for r in results)
+    if failed > len(batches) * 0.2:
+        raise RuntimeError(f"Yahoo refused {failed} of {len(batches)} price requests")
+    stocks = []
+    for item in (item for r in results if r for item in r):
+        try:
+            data = item["response"][0]
+            meta, times = data["meta"], data["timestamp"]
+            closes = data["indicators"]["quote"][0]["close"]
+            prev, price = meta["previousClose"], meta["regularMarketPrice"]
+            if meta["exchangeName"] not in EXCHANGES or prev <= MIN_PRICE or price < MIN_PRICE:
+                continue
+            stocks.append((item["symbol"], meta, prev, price, times, closes))
+        except (KeyError, IndexError, TypeError):
+            continue  # hasn't traded today
+    if not stocks:
+        raise RuntimeError("Yahoo sent no prices")
+    latest = max(times[-1] for *_, times, _ in stocks)
+    moves = []
+    for sym, meta, prev, price, times, closes in stocks:
+        # These are 5-minute bars, so look back a bit over 15 minutes. The exact move is worked out later
+        old = [c for t, c in zip(times, closes) if c and latest - 25 * 60 <= t + 300 <= latest - 10 * 60]
+        old = old or [c for t, c in zip(times, closes) if c and t + 300 < latest - 25 * 60][-1:]
+        if old and times[-1] >= latest - 20 * 60:
+            moves.append((max(price / min(old) - 1, 0), min(price / max(old) - 1, 0), sym,
+                          {"name": meta.get("shortName") or meta.get("longName") or "", "prev_close": prev}))
+    up = sorted(moves, key=lambda m: -m[0])[:limit]
+    down = sorted(moves, key=lambda m: m[1])[:limit]
+    return {sym: info for *_, sym, info in up + down}, len(stocks)
+
+
+search_blocked_until = 0  # don't keep asking for the full search when Yahoo keeps refusing it
+checked = None            # how many stocks the last whole-market scan covered
+
+
 def get_candidates(limit, wide):
     """Return {symbol: {name, prev_close}} for tradable stocks worth checking."""
-    global using_backup
+    global using_backup, search_blocked_until, checked
     from yfinance import EquityQuery as Q
 
     query = Q("and", [
@@ -139,19 +228,34 @@ def get_candidates(limit, wide):
             if prev and prev > MIN_PRICE and sym and norm(sym) not in EXCLUDED:
                 found[sym] = {"name": q.get("shortName") or "", "prev_close": prev}
 
-    using_backup = False
+    using_backup, checked = False, None
+
+    def without_search():
+        """Yahoo's full search is refused here, so do it ourselves, or use its short lists as a last resort."""
+        global using_backup, checked
+        try:
+            stocks, checked = scan_whole_market(min(limit, 75))
+            return stocks
+        except Exception as e:
+            print(f"Whole-market scan failed: {type(e).__name__}: {e}", flush=True)
+            add(backup_quotes())
+            using_backup = True
+            return found
+
+    if time.time() < search_blocked_until:
+        return without_search()
     for sort_field, want, ascending in searches:
         for offset in range(0, want, PAGE):
             size = min(PAGE, want - offset)
             try:
                 page = screen(query, offset=offset, size=size, sortField=sort_field, sortAsc=ascending)
             except Exception as refused:
+                search_blocked_until = time.time() + 3600
                 try:
-                    add(backup_quotes())
+                    return without_search()
                 except Exception:
+                    search_blocked_until = 0
                     raise refused
-                using_backup = True
-                return found
             quotes = (page or {}).get("quotes", [])
             add(quotes)
             if len(quotes) < size:
